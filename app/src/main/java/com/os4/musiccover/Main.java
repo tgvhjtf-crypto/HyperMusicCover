@@ -952,12 +952,11 @@ public class Main extends XposedModule {
         MediaCorners old = mediaCorners;
         mediaCorners = null;
         if (old == null) return;
-        ViewTreeObserver observer = old.root.getViewTreeObserver();
-        if (observer.isAlive()) observer.removeOnGlobalLayoutListener(old);
+        Gen.unlayoutChange(old.root, old);
         old.restore();
     }
 
-    private static final class MediaCorners implements ViewTreeObserver.OnGlobalLayoutListener {
+    private static final class MediaCorners implements View.OnLayoutChangeListener {
         final View root;
         final int cardId;
         ViewGroup stack;
@@ -1023,7 +1022,12 @@ public class Main extends XposedModule {
             return notificationRowRadius(null);
         }
 
-        @Override public void onGlobalLayout() {
+        @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                int oldL, int oldT, int oldR, int oldB) {
+            syncCorners();
+        }
+
+        void syncCorners() {
             if (mediaCorners != this || cardId == 0) return;
             if (stack == null || !stack.isAttachedToWindow()) stack = findStack(root);
             View next = stack == null ? null : visiblePlayer(stack);
@@ -1053,8 +1057,8 @@ public class Main extends XposedModule {
         sContainer = container;
         releaseMediaCorners();
         mediaCorners = new MediaCorners(container.getRootView());
-        container.getViewTreeObserver().addOnGlobalLayoutListener(mediaCorners);
-        mediaCorners.onGlobalLayout();
+        Gen.layoutChange(mediaCorners.root, mediaCorners);
+        mediaCorners.syncCorners();
         if (!sScreenCompared && sScreenW > 0) {
             // Boot takes the size off the Application's Resources now, possibly before any
             // keyguard; said once beside the clock's, to be sure the two are the same reading.
