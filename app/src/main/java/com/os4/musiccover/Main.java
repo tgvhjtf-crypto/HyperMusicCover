@@ -944,6 +944,93 @@ public class Main extends XposedModule {
         }
     }
 
+    // The shade and keyguard share this card. Island layouts reuse its ID, so
+    // only clip a player in the notification stack, never the whole shade.
+    private static MediaCorners mediaCorners;
+
+    private static void releaseMediaCorners() {
+        MediaCorners old = mediaCorners;
+        mediaCorners = null;
+        if (old == null) return;
+        ViewTreeObserver observer = old.root.getViewTreeObserver();
+        if (observer.isAlive()) observer.removeOnGlobalLayoutListener(old);
+        old.restore();
+    }
+
+    private static final class MediaCorners implements ViewTreeObserver.OnGlobalLayoutListener {
+        final View root;
+        final int cardId;
+        ViewGroup stack;
+        View card;
+        android.view.ViewOutlineProvider original;
+        boolean clipped;
+        float radius;
+        final android.view.ViewOutlineProvider rounded = new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline out) {
+                out.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+                out.setAlpha(0f);
+            }
+        };
+
+        MediaCorners(View root) {
+            this.root = root;
+            cardId = root.getResources().getIdentifier(
+                    "mi_media_controls", "id", "com.android.systemui");
+        }
+
+        void restore() {
+            if (card != null && card.getOutlineProvider() == rounded) {
+                card.setOutlineProvider(original);
+                card.setClipToOutline(clipped);
+            }
+            card = null;
+            original = null;
+        }
+
+        private ViewGroup findStack(View v) {
+            if (!(v instanceof ViewGroup)) return null;
+            ViewGroup group = (ViewGroup) v;
+            if (v.getClass().getName().endsWith("NotificationStackScrollLayout")) return group;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                ViewGroup hit = findStack(group.getChildAt(i));
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+
+        private float rowRadius() {
+            for (int i = 0; i < stack.getChildCount(); i++) {
+                View row = stack.getChildAt(i);
+                if (!row.isShown() || !row.getClass().getName().contains("ExpandableNotificationRow"))
+                    continue;
+                float r = outlineRadius(row);
+                if (r > 0f) return r;
+            }
+            return notificationRowRadius(null);
+        }
+
+        @Override public void onGlobalLayout() {
+            if (mediaCorners != this || cardId == 0) return;
+            if (stack == null || !stack.isAttachedToWindow()) stack = findStack(root);
+            View next = stack == null ? null : stack.findViewById(cardId);
+            if (next != null && !inNotificationStack(next)) next = null;
+            if (card != next) restore();
+            if (next == null) return;
+            card = next;
+            float r = rowRadius();
+            boolean changed = radius != r;
+            radius = r;
+            if (card.getOutlineProvider() != rounded) {
+                original = card.getOutlineProvider();
+                clipped = card.getClipToOutline();
+                card.setOutlineProvider(rounded);
+            } else if (changed) {
+                card.invalidateOutline();
+            }
+            if (!card.getClipToOutline()) card.setClipToOutline(true);
+        }
+    }
+
     /**
      * The keyguard clock container has just been attached. Also the hot-reload entry: a new
      * generation runs this against the container it inherited from the old one.
@@ -951,6 +1038,10 @@ public class Main extends XposedModule {
     public static void onContainerAttached(View container) {
         CoverMorphLayer.cancel();
         sContainer = container;
+        releaseMediaCorners();
+        mediaCorners = new MediaCorners(container.getRootView());
+        container.getViewTreeObserver().addOnGlobalLayoutListener(mediaCorners);
+        mediaCorners.onGlobalLayout();
         if (!sScreenCompared && sScreenW > 0) {
             // Boot takes the size off the Application's Resources now, possibly before any
             // keyguard; said once beside the clock's, to be sure the two are the same reading.
@@ -1035,7 +1126,7 @@ public class Main extends XposedModule {
         // A rebuilt keyguard can be a different clock style, so the nudge measured
         // against the old one means nothing - and neither does the clock view we resolved.
         ClockViews.sClockTargets.clear();
-        forgetClockRoots();
+        clearClockRootCache();
         ClockViews.forgetGlyphBox();
         ClockCollapse.onAttached();
         // A rebuilt keyguard has a new foreground layer, and a restored cover mode came
@@ -1062,6 +1153,7 @@ public class Main extends XposedModule {
                 if (sContainer == chain.getThisObject()) {
                     CoverMorphLayer.cancel();
                     ClockCollapse.onDetached();
+                    releaseMediaCorners();
                     sContainer = null;
                     Xp.log(TAG + "clock container detached");
                 }
@@ -3237,7 +3329,7 @@ public class Main extends XposedModule {
         ClockViews.sSigViews = new View[0];
         ClockViews.sClockTargets.clear();
         ClockViews.sNoClockAt.clear();
-        forgetClockRoots();
+        clearClockRootCache();
         ClockViews.forgetGlyphBox();
     }
 
@@ -4962,7 +5054,13 @@ public class Main extends XposedModule {
     }
 
     /** A keyguard rebuild re-inflates the clock containers; the pair above is stale from here. */
+    // Called by SystemUiRetire when the module is hot-reloaded.
     static void forgetClockRoots() {
+        releaseMediaCorners();
+        clearClockRootCache();
+    }
+
+    private static void clearClockRootCache() {
         sRootsCache = null;
         sRootsFor = null;
     }
