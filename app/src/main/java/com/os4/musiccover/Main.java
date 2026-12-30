@@ -998,6 +998,20 @@ public class Main extends XposedModule {
             return null;
         }
 
+        // Skip hidden copies during shade transitions and keep searching if an
+        // island with the same resource ID precedes the actual player.
+        private View visiblePlayer(View v) {
+            if (v.getVisibility() != View.VISIBLE) return null;
+            if (v.getId() == cardId && inNotificationStack(v)) return v;
+            if (!(v instanceof ViewGroup)) return null;
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View hit = visiblePlayer(group.getChildAt(i));
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+
         private float rowRadius() {
             for (int i = 0; i < stack.getChildCount(); i++) {
                 View row = stack.getChildAt(i);
@@ -1012,8 +1026,7 @@ public class Main extends XposedModule {
         @Override public void onGlobalLayout() {
             if (mediaCorners != this || cardId == 0) return;
             if (stack == null || !stack.isAttachedToWindow()) stack = findStack(root);
-            View next = stack == null ? null : stack.findViewById(cardId);
-            if (next != null && !inNotificationStack(next)) next = null;
+            View next = stack == null ? null : visiblePlayer(stack);
             if (card != next) restore();
             if (next == null) return;
             card = next;
