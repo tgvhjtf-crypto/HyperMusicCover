@@ -46,6 +46,14 @@ jobs:
       - name: Build debug
         run: ./gradlew --no-daemon assembleDebug
 
+      # Preserve the debug APK for device testing even if later checks fail.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
       # Release is built too, unsigned-but-for-the-debug-key here: the point is that the
       # release variant compiles, so a nightly never fails for a reason CI could have caught.
       - name: Build release
@@ -56,15 +64,12 @@ jobs:
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
 
+      - name: Show failed unit tests
+        if: failure()
+        run: grep -h -A 5 '<failure' app/build/test-results/testDebugUnitTest/TEST-*.xml || true
+
       - name: Lint
         run: ./gradlew --no-daemon lintDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk-debug
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
 
       - uses: actions/upload-artifact@v4
         if: always()
