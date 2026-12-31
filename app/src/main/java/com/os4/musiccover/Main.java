@@ -944,107 +944,146 @@ public class Main extends XposedModule {
         }
     }
 
-    // The shade and keyguard share this card. Island layouts reuse its ID, so
-    // only clip a player in the notification stack, never the whole shade.
+    // HyperOS draws the glass on media_bg and the rim on MiuiMediaHeaderView.
+    // The controls alone cannot clip either a sibling or their parent.
     private static MediaCorners mediaCorners;
 
     private static void releaseMediaCorners() {
         MediaCorners old = mediaCorners;
         mediaCorners = null;
         if (old == null) return;
+        Gen.unpreDraw(old.root, old);
         Gen.unlayoutChange(old.root, old);
         old.restore();
     }
 
-    private static final class MediaCorners implements View.OnLayoutChangeListener {
+    private static final class MediaCorners implements ViewTreeObserver.OnPreDrawListener, View.OnLayoutChangeListener {
         final View root;
-        final int cardId;
-        ViewGroup stack;
-        View card;
-        android.view.ViewOutlineProvider original;
-        boolean clipped;
+        final int controlsId, bgId, dimen;
+        long nextScan;
         float radius;
-        final android.view.ViewOutlineProvider rounded = new android.view.ViewOutlineProvider() {
-            @Override public void getOutline(View view, android.graphics.Outline out) {
-                out.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-                out.setAlpha(0f);
-            }
-        };
+        View row;
+        final java.util.ArrayList<Clip> clips = new java.util.ArrayList<>();
 
         MediaCorners(View root) {
             this.root = root;
-            cardId = root.getResources().getIdentifier(
-                    "mi_media_controls", "id", "com.android.systemui");
+            android.content.res.Resources res = root.getResources();
+            controlsId = res.getIdentifier("mi_media_controls", "id", "com.android.systemui");
+            bgId = res.getIdentifier("media_bg", "id", "com.android.systemui");
+            dimen = res.getIdentifier("notification_item_bg_radius", "dimen", "com.android.systemui");
+        }
+
+        private final class Clip extends android.view.ViewOutlineProvider {
+            final View view;
+            android.view.ViewOutlineProvider original;
+            boolean clipped, seen;
+            Clip(View view) { this.view = view; }
+
+            @Override public void getOutline(View v, android.graphics.Outline out) {
+                out.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
+            }
+
+            void apply() {
+                if (view.getOutlineProvider() != this) {
+                    original = view.getOutlineProvider();
+                    clipped = view.getClipToOutline();
+                    view.setOutlineProvider(this);
+                }
+                if (!view.getClipToOutline()) view.setClipToOutline(true);
+            }
+
+            void restore() {
+                if (view.getOutlineProvider() != this) return;
+                view.setOutlineProvider(original);
+                view.setClipToOutline(clipped);
+            }
         }
 
         void restore() {
-            if (card != null && card.getOutlineProvider() == rounded) {
-                card.setOutlineProvider(original);
-                card.setClipToOutline(clipped);
-            }
-            card = null;
-            original = null;
+            for (Clip clip : clips) clip.restore();
+            clips.clear();
         }
 
-        private ViewGroup findStack(View v) {
-            if (!(v instanceof ViewGroup)) return null;
+        void mark(View v) {
+            if (v == null || v.getWidth() <= 0 || v.getHeight() <= 0) return;
+            for (Clip clip : clips) {
+                if (clip.view == v) {
+                    clip.seen = true;
+                    return;
+                }
+            }
+            Clip clip = new Clip(v);
+            clip.seen = true;
+            clips.add(clip);
+            Xp.log(TAG + "media corners v2: " + viewIdOf(v) + " " + v.getClass().getSimpleName()
+                    + " " + v.getWidth() + "x" + v.getHeight());
+        }
+
+        void scan(View v, boolean header) {
+            if (v.getVisibility() != View.VISIBLE) return;
+            String name = v.getClass().getName();
+            if (name.contains("PlayerIsland")) return;
+            if (name.contains("ExpandableNotificationRow")) {
+                if (row == null && v.getHeight() > 0) row = v;
+                return;
+            }
+            if (name.contains("MiuiMediaHeaderView")) {
+                header = true;
+                mark(v);
+                mark(headerMediaBg(v));
+            }
+            int id = v.getId();
+            if (id > 0 && id == controlsId) {
+                mark(v);
+                mark(findByName(v, "media_bg"));
+            } else if (id > 0 && id == bgId
+                    && (header || inNotificationStack(v))) {
+                mark(v);
+            }
+            if (!(v instanceof ViewGroup)) return;
             ViewGroup group = (ViewGroup) v;
-            if (v.getClass().getName().endsWith("NotificationStackScrollLayout")) return group;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                ViewGroup hit = findStack(group.getChildAt(i));
-                if (hit != null) return hit;
-            }
-            return null;
+            for (int i = 0; i < group.getChildCount(); i++) scan(group.getChildAt(i), header);
         }
 
-        // Skip hidden copies during shade transitions and keep searching if an
-        // island with the same resource ID precedes the actual player.
-        private View visiblePlayer(View v) {
-            if (v.getVisibility() != View.VISIBLE) return null;
-            if (v.getId() == cardId && inNotificationStack(v)) return v;
-            if (!(v instanceof ViewGroup)) return null;
-            ViewGroup group = (ViewGroup) v;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                View hit = visiblePlayer(group.getChildAt(i));
-                if (hit != null) return hit;
+        void refresh() {
+            for (Clip clip : clips) clip.seen = false;
+            row = null;
+            scan(root, false);
+            for (int i = clips.size() - 1; i >= 0; i--) {
+                if (!clips.get(i).seen) clips.remove(i).restore();
             }
-            return null;
-        }
-
-        private float rowRadius() {
-            for (int i = 0; i < stack.getChildCount(); i++) {
-                View row = stack.getChildAt(i);
-                if (!row.isShown() || !row.getClass().getName().contains("ExpandableNotificationRow"))
-                    continue;
-                float r = outlineRadius(row);
-                if (r > 0f) return r;
+            float r = dimen == 0 ? 0f : root.getResources().getDimension(dimen);
+            if (r <= 0f) r = notificationRowRadius(row);
+            if (r != radius) {
+                radius = r;
+                for (Clip clip : clips) clip.view.invalidateOutline();
+                if (!clips.isEmpty()) Xp.log(TAG + "media corners radius=" + r);
             }
-            return notificationRowRadius(null);
+            row = null;
         }
 
         @Override public void onLayoutChange(View v, int l, int t, int r, int b,
                 int oldL, int oldT, int oldR, int oldB) {
-            syncCorners();
+            if (clips.isEmpty() || r - l != oldR - oldL || b - t != oldB - oldT) nextScan = 0;
         }
 
-        void syncCorners() {
-            if (mediaCorners != this || cardId == 0) return;
-            if (stack == null || !stack.isAttachedToWindow()) stack = findStack(root);
-            View next = stack == null ? null : visiblePlayer(stack);
-            if (card != next) restore();
-            if (next == null) return;
-            card = next;
-            float r = rowRadius();
-            boolean changed = radius != r;
-            radius = r;
-            if (card.getOutlineProvider() != rounded) {
-                original = card.getOutlineProvider();
-                clipped = card.getClipToOutline();
-                card.setOutlineProvider(rounded);
-            } else if (changed) {
-                card.invalidateOutline();
+        @Override public boolean onPreDraw() {
+            if (mediaCorners != this) return true;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (!clips.isEmpty() && !clips.get(0).view.isAttachedToWindow()) nextScan = 0;
+            if (now >= nextScan) {
+                nextScan = now + 500L;
+                try {
+                    refresh();
+                } catch (RuntimeException e) {
+                    nextScan = now + 10000L;
+                    Xp.w(TAG + "media corners scan: " + e);
+                    restore();
+                }
             }
-            if (!card.getClipToOutline()) card.setClipToOutline(true);
+            // Reapply only if SystemUI replaced the provider or disabled clipping.
+            for (int i = 0; i < clips.size(); i++) clips.get(i).apply();
+            return true;
         }
     }
 
@@ -1058,7 +1097,7 @@ public class Main extends XposedModule {
         releaseMediaCorners();
         mediaCorners = new MediaCorners(container.getRootView());
         Gen.layoutChange(mediaCorners.root, mediaCorners);
-        mediaCorners.syncCorners();
+        Gen.preDraw(mediaCorners.root, mediaCorners);
         if (!sScreenCompared && sScreenW > 0) {
             // Boot takes the size off the Application's Resources now, possibly before any
             // keyguard; said once beside the clock's, to be sure the two are the same reading.
